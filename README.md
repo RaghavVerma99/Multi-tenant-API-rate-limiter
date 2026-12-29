@@ -70,18 +70,19 @@ Deferred until the core works:
 - Adaptive limits driven by AI or traffic forecasts
 - A general-purpose policy language
 
-## Suggested first local run
+## Local run (M1 skeleton)
 
-The exact commands can be filled in when the scaffold is created. The expected flow is:
+M1 includes the settings, FastAPI app, health endpoints, and local dependency services. The limiter and control-plane flow arrives in later milestones.
 
 ```text
-1. Start PostgreSQL and Redis with Docker Compose.
-2. Copy the example environment file and set local-only credentials.
-3. Apply the schema and seed one demo tenant, plan, and API key.
-4. Start the FastAPI service.
-5. Send a burst of requests to the protected demo endpoint.
-6. Compare `Retry-After` and metrics for the selected algorithm.
-7. Run the focused tests, then the whole suite.
+1. Create and activate a Python 3.12+ virtual environment.
+2. Install the package and test tools: pip install -e ".[dev]"
+3. Copy .env.example to .env and fill the empty values with local-only credentials and connection URLs.
+4. Start PostgreSQL and Redis: docker compose up -d postgres redis
+5. Apply the identity schema: python -m ratelimit.db
+6. Start the API: uvicorn ratelimit.main:create_app --factory --host 127.0.0.1 --port 8000
+7. Check GET /healthz and GET /readyz.
+8. Run pytest. Live integration tests also need RUN_INTEGRATION=1 and running services.
 ```
 
 ## Documentation map
