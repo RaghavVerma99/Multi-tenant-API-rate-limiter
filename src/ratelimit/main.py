@@ -1,0 +1,54 @@
+"""FastAPI application factory."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+
+from .api import admin, health
+from .config import Settings
+from .db import Database
+from .dependencies import DependencyChecks, RuntimeDependencies
+from .errors import ApiError, api_error_handler
+from .repositories import KeyRepository, SqlAlchemyKeyRepository
+
+
+def create_app(
+    settings: Settings | None = None,
+    dependencies: DependencyChecks | None = None,
+    key_repository: KeyRepository | None = None,
+) -> FastAPI:
+    """Create the service application with health and API-key identity routes."""
+    resolved_settings = settings or Settings.from_env()
+    runtime_dependencies: DependencyChecks = (
+        dependencies or RuntimeDependencies(resolved_settings)
+    )
+
+    database: Database | None = None
+    if key_repository is None:
+        database = Database(resolved_settings.database_url)
+        key_repository = SqlAlchemyKeyRepository(database.session_factory)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            await runtime_dependencies.aclose()
+            if database is not None:
+                await database.dispose()
+
+    app = FastAPI(
+        title="Multi-tenant API rate limiter",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+    app.state.settings = resolved_settings
+    app.state.dependencies = runtime_dependencies
+    app.state.key_repository = key_repository
+    app.add_exception_handler(ApiError, api_error_handler)
+    app.include_router(health.router)
+    app.include_router(admin.router)
+    return app

@@ -1,0 +1,148 @@
+# Decision log
+
+Record the decision, why it was chosen, and what is given up. Revisit a decision only when new test or operational evidence changes the trade-off.
+
+## D1 — FastAPI, PostgreSQL, Redis, and Lua
+
+**Decision**  Use FastAPI for HTTP, PostgreSQL for stable tenant configuration, and Redis with Lua for request-time decisions.
+
+**Reason**  The service needs a Python API, durable control-plane data, shared state across API instances, and atomic counter operations.
+
+**Trade-off**  Redis is now an availability dependency for protected requests, and Lua scripts require careful bounds and tests.
+
+## D2 — Fixed window, sliding-window log, and token bucket
+
+**Decision**  Implement the three algorithms as explicit strategies behind one decision interface.
+
+**Reason**  Fixed counter and sliding log directly compare simple approximate quotas with exact rolling counts. Token bucket demonstrates explicit burst capacity and refill.
+
+**Trade-off**  Three strategies increase test surface and configuration complexity. Shared output fields and common test vectors should reduce accidental behavior drift.
+
+## D3 — Redis is the decision store
+
+**Decision**  Every API instance reads and updates the same Redis state through an atomic script.
+
+**Reason**  Per-process counters cannot enforce a shared tenant limit behind multiple service instances.
+
+**Trade-off**  A Redis outage makes protected routes unavailable. Release 1 fails closed with 503. Per-route fail-open configuration is deferred.
+
+## D4 — API keys are random and shown once
+
+**Decision**  Generate high-entropy API-key secrets, store only a prefix and digest, and return plaintext only when the key is created.
+
+**Reason**  A database or log leak should not directly reveal usable keys.
+
+**Trade-off**  The service cannot show a key again. The tenant must revoke it and issue a replacement if lost.
+
+## D5 — One effective policy and explicit precedence
+
+**Decision**  Resolve one policy in this order: route-specific API-key override, API-key override, route-specific tenant override, tenant override, then plan default. There is no service-default fallback. Every active tenant requires an active plan. Missing or invalid policy fails closed.
+
+**Reason**  This gives operators route and identity-level controls without two sequential policy checks that could partially consume quota. Tenant overrides use tenant scope. API-key overrides use key scope. Plan defaults explicitly choose tenant or API-key scope. An override may change algorithm and quota values, but cannot change its owning scope.
+
+**Trade-off**  Release 1 selects one effective policy per request. Independent stacked quotas require a future atomic composite decision.
+
+## D6 — Single admin credential for release 1
+
+**Decision**  Protect operator routes and `/metrics` with an environment-configured high-entropy `ADMIN_API_KEY`, compared in constant time. Missing or invalid credentials return 401. Plans are seeded and read-only through the API.
+
+**Reason**  A single-operator learning project does not need an operator identity database or role system.
+
+**Trade-off**  There is no per-operator audit identity or role delegation. Multi-operator authentication is a later extension.
+
+## D7 — Immediate API-key revocation
+
+**Decision**  Check key status in PostgreSQL on every authenticated request. Unknown, expired, or revoked keys return 401.
+
+**Reason**  Immediate revocation is simpler to reason about and test than a cache invalidation window.
+
+**Trade-off**  Each request depends on PostgreSQL for key verification. Add an auth cache only with an explicit revocation freshness guarantee.
+
+## D8 — Fail-closed protected routes and explicit health paths
+
+**Decision**  Protected requests fail closed with 503 when Redis is unavailable. `/healthz` reports process liveness only. `/readyz` checks PostgreSQL and Redis. There is no per-route fail-open setting in release 1.
+
+**Reason**  Silently allowing requests during a Redis outage would bypass tenant and cost limits.
+
+**Trade-off**  A Redis outage takes protected endpoints out of service until the dependency recovers.
+
+## D9 — Weighted usage is token-bucket only
+
+**Decision**  `/v1/demo/weighted` accepts `estimated_tokens` from 1 to a configured maximum of 10,000 and requires an effective token-bucket policy. A cost above bucket capacity returns 422 before Redis mutation. A different algorithm returns 409 `POLICY_UNSUPPORTED`.
+
+**Reason**  Token buckets naturally consume weighted units. Fixed-window and sliding-window-log policies in release 1 count requests and do not claim to represent weighted token use.
+
+**Trade-off**  The weighted demonstration works only when the route has a token-bucket policy. It does not measure real model usage or billing.
+
+## D10 — Usage endpoint is charged
+
+**Decision**  `GET /v1/usage` consumes one request unit under the same effective policy. Its response describes state after the decision. Current usage comes from the algorithm state in Redis and expires with that state. Prometheus metrics are process aggregates, not durable tenant history.
+
+**Reason**  Charging the route avoids an unmetered read path that could be abused.
+
+**Trade-off**  A tenant at quota may receive 429 instead of a usage snapshot. The rejection still includes a retry hint when known.
+
+## D11 — Redis time and deterministic tests
+
+**Decision**  Production Lua scripts use Redis `TIME` and accept no caller-controlled clock argument. Tests seed Redis keys relative to current Redis time and test pure time arithmetic with injected values outside the production script path.
+
+**Reason**  This avoids application-instance clock drift while keeping tests deterministic without a production test-clock switch.
+
+**Trade-off**  Some integration tests still require a live test Redis instance.
+
+## D12 — Local benchmark is release 1 scope
+
+**Decision**  Implement `scripts/benchmark.py` with asyncio and the existing httpx dependency. Release 1 requires a repeatable Docker Compose benchmark against one local Redis instance. Cloud deployment and publication of cloud results are optional follow-up work.
+
+**Reason**  A reproducible local baseline is possible without new load-test services or cloud costs.
+
+**Trade-off**  Local measurements do not represent managed or clustered production Redis.
+
+## D13 — Canonical Redis key format
+
+**Decision**  Use a tenant hash tag in every key. Tenant-scoped keys omit API-key ID from the limiter identity. Key-scoped keys include it after the hash tag.
+
+```text
+rl:{t:<tenant-uuid>}:scope:t:route:<route-id>:policy:<policy-id>:v:<version>:fw:<window-id>
+rl:{t:<tenant-uuid>}:scope:t:route:<route-id>:policy:<policy-id>:v:<version>:swl
+rl:{t:<tenant-uuid>}:scope:t:route:<route-id>:policy:<policy-id>:v:<version>:tb
+rl:{t:<tenant-uuid>}:scope:k:<api-key-uuid>:route:<route-id>:policy:<policy-id>:v:<version>:fw:<window-id>
+rl:{t:<tenant-uuid>}:scope:k:<api-key-uuid>:route:<route-id>:policy:<policy-id>:v:<version>:swl
+rl:{t:<tenant-uuid>}:scope:k:<api-key-uuid>:route:<route-id>:policy:<policy-id>:v:<version>:tb
+```
+
+**Reason**  Tenant-scoped quotas aggregate across keys. API-key-scoped keys remain distinct. A shared tenant hash tag keeps keys for a future atomic composite script in one Redis Cluster slot.
+
+**Trade-off**  A single-tenant composite script would map all keys for that tenant to one slot. Large tenants may need a different partitioning strategy.
+
+## D14 — Metrics avoid tenant and key labels
+
+**Decision**  Prometheus metrics use bounded labels such as algorithm, outcome, and operation. Tenant-specific history is served separately with tenant authentication.
+
+**Reason**  Raw or high-cardinality labels can increase memory use and expose customer activity.
+
+**Trade-off**  Global metrics cannot directly answer every per-tenant question. A tenant usage endpoint or a separate analytics store is needed for that.
+
+## D15 — No provider call in the AI usage demo
+
+**Decision**  The first AI-oriented quota example simulates token cost and does not call a model provider.
+
+**Reason**  It keeps the project inexpensive and focuses the demo on quota correctness and weighted cost.
+
+**Trade-off**  It does not prove provider integration, token counting, or billing reconciliation.
+
+## D16 — M1 skeleton dependencies and health payloads
+
+**Decision**  Use FastAPI and uvicorn for the HTTP service, SQLAlchemy 2 async with psycopg for the PostgreSQL readiness probe, redis-py asyncio for the Redis readiness probe, and python-dotenv to load the local `.env`. Tests use pytest, pytest-asyncio, and httpx. `GET /healthz` returns `200 {"status":"ok"}` without dependency checks. `GET /readyz` returns `200` with both dependencies `ready` or `503` with each dependency marked `ready` or `unavailable`, and never includes credentials, URLs, or exception text.
+
+**Reason**  These are the smallest dependencies needed for the planned stack's API, dependency readiness checks, local `.env` flow, and async tests in M1. The readiness endpoint needs real PostgreSQL and Redis probes, and these are the stack's planned clients.
+
+**Trade-off**  M1 installs database and Redis drivers before tenant or limiter features exist. `/readyz` exposes per-dependency availability but no diagnostic detail; operators must use local service logs to diagnose failures.
+
+## D17 — API-key identity format, storage, and schema bootstrap
+
+**Decision**  API keys use the format `rl_live_<8 hex prefix>.<43-character URL-safe token>`. Only the lookup prefix and a 32-byte SHA-256 digest of the complete key are stored in PostgreSQL `BYTEA`; the full key is returned once as `secret` from `POST /admin/v1/tenants/{tenant_id}/keys` with `Cache-Control: no-store`. Every tenant authentication call parses the prefix, reads the current key/tenant row from PostgreSQL with no cache, compares digests in constant time, and then checks key status/expiry (`401` for malformed, unknown, digest-mismatched, expired, or revoked keys) and tenant status (`403` for suspended tenants, checked only after key validity). Admin routes compare the bearer credential to `ADMIN_API_KEY` in constant time and return a neutral `401` on failure. The identity slice creates only `plans` (minimal columns), `tenants`, and `api_keys` from SQLAlchemy metadata via `python -m ratelimit.db`; no migration dependency is added yet. Plan policy/override tables remain deferred to the policy milestones.
+
+**Reason**  Random high-entropy material makes a one-way digest safe for lookup verification without storing usable plaintext. Checking the row on every request satisfies immediate revocation and the no-authentication-cache rule. Metadata bootstrap keeps this step dependency-free while the schema is small and local-only.
+
+**Trade-off**  There is no migration history yet, so schema evolution needs an explicit migration decision before real data exists. Every tenant request incurs a PostgreSQL lookup. Issuing keys requires an existing tenant row; tenant creation and plan seeding routes are deferred.
