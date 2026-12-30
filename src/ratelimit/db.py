@@ -7,6 +7,7 @@ import asyncio
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 from .config import Settings
+from .loop import selector_loop_factory
 from .models import Base
 
 _CONNECT_TIMEOUT_SECONDS = 2
@@ -44,4 +45,4 @@ async def init_schema(settings: Settings | None = None) -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(init_schema())
+    asyncio.run(init_schema(), loop_factory=selector_loop_factory)

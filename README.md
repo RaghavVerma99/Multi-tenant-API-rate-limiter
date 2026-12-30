@@ -72,17 +72,18 @@ Deferred until the core works:
 
 ## Local run (M1 skeleton)
 
-M1 includes the settings, FastAPI app, health endpoints, and local dependency services. The limiter and control-plane flow arrives in later milestones.
+M1 includes the settings, FastAPI app, health endpoints, and local dependency services. M2 adds the control-plane foundation: tenant creation/update, API-key issuance/revocation, plan seeding, policy overrides, and effective-policy inspection. Rate-limiting enforcement arrives in later milestones.
 
 ```text
 1. Create and activate a Python 3.12+ virtual environment.
 2. Install the package and test tools: pip install -e ".[dev]"
 3. Copy .env.example to .env and fill the empty values with local-only credentials and connection URLs.
 4. Start PostgreSQL and Redis: docker compose up -d postgres redis
-5. Apply the identity schema: python -m ratelimit.db
-6. Start the API: uvicorn ratelimit.main:create_app --factory --host 127.0.0.1 --port 8000
-7. Check GET /healthz and GET /readyz.
-8. Run pytest. Live integration tests also need RUN_INTEGRATION=1 and running services.
+5. Apply the schema: python -m ratelimit.db
+6. Seed demo plans (idempotent): python -m ratelimit.seed
+7. Start the API: uvicorn ratelimit.main:create_app --factory --loop ratelimit.loop:selector_loop_factory --host 127.0.0.1 --port 8000
+8. Check GET /healthz and GET /readyz.
+9. Run pytest. Live integration tests also need RUN_INTEGRATION=1 and running services.
 ```
 
 ## Documentation map

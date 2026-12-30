@@ -6,12 +6,21 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .api import admin, health
 from .config import Settings
 from .db import Database
 from .dependencies import DependencyChecks, RuntimeDependencies
-from .errors import ApiError, api_error_handler
+from .errors import (
+    ApiError,
+    api_error_handler,
+    http_error_handler,
+    unhandled_error_handler,
+    validation_error_handler,
+)
+from .middleware import RequestBodyLimitMiddleware
 from .repositories import KeyRepository, SqlAlchemyKeyRepository
 
 
@@ -48,7 +57,11 @@ def create_app(
     app.state.settings = resolved_settings
     app.state.dependencies = runtime_dependencies
     app.state.key_repository = key_repository
+    app.add_middleware(RequestBodyLimitMiddleware)
     app.add_exception_handler(ApiError, api_error_handler)
+    app.add_exception_handler(StarletteHTTPException, http_error_handler)
+    app.add_exception_handler(RequestValidationError, validation_error_handler)
+    app.add_exception_handler(Exception, unhandled_error_handler)
     app.include_router(health.router)
     app.include_router(admin.router)
     return app

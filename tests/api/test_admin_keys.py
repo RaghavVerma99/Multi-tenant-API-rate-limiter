@@ -150,6 +150,8 @@ async def test_issue_key_unknown_tenant_returns_404(
         {"name": "x" * 101},
         {"expires_at": (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()},
         {"expires_at": "2030-01-01T00:00:00"},
+        {"expires_at": 1893456000},
+        {"expires_at": 1893456000.0},
         {"unexpected": "field"},
     ],
 )
@@ -296,6 +298,55 @@ async def test_admin_key_operations_never_log_secret_digest_or_admin_credential(
     assert secret not in issue_response.text.replace(secret, "", 1)
 
 
+async def test_issue_key_rejects_oversized_body_without_creating_key(
+    api_client, key_repository, tenant_id, admin_headers
+) -> None:
+    oversized_body = b'{"name":"ok"}' + b" " * 20_000
+
+    response = await api_client.post(
+        f"/admin/v1/tenants/{tenant_id}/keys",
+        headers={**admin_headers, "Content-Type": "application/json"},
+        content=oversized_body,
+    )
+
+    assert response.status_code == 413
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json() == {
+        "error": {
+            "code": "PAYLOAD_TOO_LARGE",
+            "message": "Request body too large",
+        }
+    }
+    assert key_repository.keys == {}
+    assert key_repository.create_commits == 0
+
+
+async def test_issue_key_rejects_streamed_oversized_body_without_content_length(
+    api_client, key_repository, tenant_id, admin_headers
+) -> None:
+    async def oversized_chunks():
+        yield b'{"name":"ok"}'
+        for _ in range(5):
+            yield b" " * 5000
+
+    response = await api_client.post(
+        f"/admin/v1/tenants/{tenant_id}/keys",
+        headers={**admin_headers, "Content-Type": "application/json"},
+        content=oversized_chunks(),
+    )
+
+    assert response.status_code == 413
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json() == {
+        "error": {
+            "code": "PAYLOAD_TOO_LARGE",
+            "message": "Request body too large",
+        }
+    }
+    assert key_repository.keys == {}
+    assert key_repository.create_commits == 0
+
+
 async def test_openapi_lists_key_admin_routes_and_bearer_scheme(api_client) -> None:
     response = await api_client.get("/openapi.json")
 
@@ -312,3 +363,26 @@ async def test_openapi_lists_key_admin_routes_and_bearer_scheme(api_client) -> N
     assert "401" in revoke["responses"]
     assert "404" in revoke["responses"]
     assert "AdminBearer" in schema["components"]["securitySchemes"]
+
+
+async def test_openapi_references_error_envelope_for_admin_error_responses(
+    api_client,
+) -> None:
+    response = await api_client.get("/openapi.json")
+
+    assert response.status_code == 200
+    schema = response.json()
+    paths = schema["paths"]
+
+    for operation in (
+        paths["/admin/v1/tenants/{tenant_id}/keys"]["post"],
+        paths["/admin/v1/keys/{key_id}"]["delete"],
+    ):
+        for status_code in ("401", "404", "413", "422", "503"):
+            content = operation["responses"][status_code]["content"]
+            assert content["application/json"]["schema"] == {
+                "$ref": "#/components/schemas/ErrorEnvelope"
+            }
+
+    assert "ErrorEnvelope" in schema["components"]["schemas"]
+    assert "ErrorDetail" in schema["components"]["schemas"]

@@ -146,3 +146,27 @@ rl:{t:<tenant-uuid>}:scope:k:<api-key-uuid>:route:<route-id>:policy:<policy-id>:
 **Reason**  Random high-entropy material makes a one-way digest safe for lookup verification without storing usable plaintext. Checking the row on every request satisfies immediate revocation and the no-authentication-cache rule. Metadata bootstrap keeps this step dependency-free while the schema is small and local-only.
 
 **Trade-off**  There is no migration history yet, so schema evolution needs an explicit migration decision before real data exists. Every tenant request incurs a PostgreSQL lookup. Issuing keys requires an existing tenant row; tenant creation and plan seeding routes are deferred.
+
+## D18 — Bounded HTTP request bodies
+
+**Decision**  Limit every HTTP request body to 16 KiB in ASGI middleware. Reject oversized `Content-Length` values before routing and stop streamed bodies once the limit is crossed, returning `413` with the standard error envelope and `Cache-Control: no-store`.
+
+**Reason**  The security boundary requires bounded request bodies, and validation alone cannot prevent memory or parsing work from unbounded input. Rejecting both declared and streamed bodies closes the missing-`Content-Length` path.
+
+**Trade-off**  Legitimate request bodies above 16 KiB are rejected; current admin requests are far below this cap. The limit is fixed rather than per-route in release 1, and the streaming check is enforced inside the request path rather than by a reverse proxy.
+
+## D19 — Selector event loop on Windows
+
+**Decision**  Provide `ratelimit.loop.selector_loop_factory` and use it for schema bootstrap (`python -m ratelimit.db`) and the documented uvicorn startup command. On Windows, integration tests use the same selector loop via the pytest-asyncio loop factory hook; other platforms use the default loop.
+
+**Reason**  psycopg's async driver cannot run on Windows' default Proactor event loop, so readiness checks and database-backed routes fail or integration tests hang/fail there. A selector loop keeps the documented local run path and live tests working without changing application logic or production dependencies.
+
+**Trade-off**  Windows local runs need the explicit `--loop ratelimit.loop:selector_loop_factory` flag until the default changes. The selector loop has lower throughput for some socket I/O, which is acceptable for local verification and not a benchmarked claim.
+
+## D20 ? M2 control-plane schema and plan seeding
+
+**Decision**  Extend `plans` with bounded default policy fields (`scope`, `algorithm`, request/window or token-bucket quota fields, `policy_version`) and add `tenant_policy_overrides` / `api_key_policy_overrides` tables with optional `route_id`, the same bounded quota shape, and partial unique indexes for default-vs-route overrides. Plans are seeded locally by `python -m ratelimit.seed` (idempotent by plan name); HTTP plan mutation remains out of scope. Tenant/admin policy routes validate inputs, persist overrides, and resolve effective policy by the documented precedence without exposing secrets.
+
+**Reason**  This provides the persistent control-plane foundation required before Redis limiter enforcement (M3+) while preserving the "plans seeded/read-only over HTTP" contract and fail-closed behavior for missing/invalid policy configuration.
+
+**Trade-off**  Schema bootstrap still uses SQLAlchemy metadata create-all (no migration framework). Existing databases created before M2 need a manual migration/rebuild to pick up new columns/tables. The seed command creates only demo plans (`starter`, `growth`) and does not provide a general plan-admin API.

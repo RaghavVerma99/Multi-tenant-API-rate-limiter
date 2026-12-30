@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import sys
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -21,6 +23,12 @@ from ratelimit.repositories import (
     KeyConflictError,
     RepositoryUnavailableError,
 )
+
+if sys.platform == "win32":
+
+    def pytest_asyncio_loop_factories(config, item):
+        """Use a selector loop on Windows so psycopg async integration tests run."""
+        return {"selector": asyncio.SelectorEventLoop}
 
 
 class FakeDependencies:
@@ -78,6 +86,33 @@ class StoredKey:
     last_used_at: datetime | None = None
 
 
+@dataclass
+class StoredPlan:
+    id: UUID
+    name: str
+    is_active: bool
+    scope: str
+    algorithm: str
+    limit_value: int | None
+    window_seconds: int | None
+    capacity: int | None
+    refill_rate_per_second: object | None
+    policy_version: int = 1
+
+
+@dataclass
+class StoredOverride:
+    id: UUID
+    owner_id: UUID
+    route_id: str | None
+    algorithm: str
+    limit_value: int | None
+    window_seconds: int | None
+    capacity: int | None
+    refill_rate_per_second: object | None
+    policy_version: int = 1
+
+
 class InMemoryKeyRepository:
     """In-memory stand-in with the same contract as the SQL repository.
 
@@ -85,8 +120,11 @@ class InMemoryKeyRepository:
     """
 
     def __init__(self) -> None:
+        self.plans: dict[UUID, StoredPlan] = {}
         self.tenants: dict[UUID, StoredTenant] = {}
         self.keys: dict[UUID, StoredKey] = {}
+        self.tenant_overrides: dict[tuple[UUID, str | None], StoredOverride] = {}
+        self.key_overrides: dict[tuple[UUID, str | None], StoredOverride] = {}
         self._prefix_index: dict[str, UUID] = {}
         self.tenant_lookups = 0
         self.auth_lookups = 0
@@ -94,13 +132,33 @@ class InMemoryKeyRepository:
         self.revoke_commits = 0
         self.unavailable = False
 
-    def seed_tenant(self, name: str = "Test tenant", *, status: str = "active") -> UUID:
+    def seed_plan(self, name: str = "Test plan", **kwargs) -> UUID:
+        plan_id = uuid.uuid4()
+        defaults = dict(
+            id=plan_id,
+            name=name,
+            is_active=True,
+            scope="tenant",
+            algorithm="fixed_window",
+            limit_value=60,
+            window_seconds=60,
+            capacity=None,
+            refill_rate_per_second=None,
+            policy_version=1,
+        )
+        defaults.update(kwargs)
+        self.plans[plan_id] = StoredPlan(**defaults)
+        return plan_id
+
+    def seed_tenant(self, name: str = "Test tenant", *, status: str = "active", plan_id: UUID | None = None) -> UUID:
+        if plan_id is None:
+            plan_id = self.seed_plan()
         tenant_id = uuid.uuid4()
         self.tenants[tenant_id] = StoredTenant(
             id=tenant_id,
             name=name,
             status=status,
-            plan_id=uuid.uuid4(),
+            plan_id=plan_id,
         )
         return tenant_id
 
@@ -145,6 +203,120 @@ class InMemoryKeyRepository:
         self._check_available()
         self.tenant_lookups += 1
         return tenant_id in self.tenants
+
+    async def get_tenant(self, tenant_id: UUID):
+        self._check_available()
+        from ratelimit.repositories import TenantRecord
+        row = self.tenants.get(tenant_id)
+        return TenantRecord(id=row.id, name=row.name, status=row.status, plan_id=row.plan_id) if row else None
+
+    async def get_plan(self, plan_id: UUID):
+        self._check_available()
+        from ratelimit.repositories import PlanRecord
+        row = self.plans.get(plan_id)
+        if row is None:
+            return None
+        from decimal import Decimal
+        return PlanRecord(id=row.id, name=row.name, is_active=row.is_active, scope=row.scope, algorithm=row.algorithm, limit_value=row.limit_value, window_seconds=row.window_seconds, capacity=row.capacity, refill_rate_per_second=Decimal(str(row.refill_rate_per_second)) if row.refill_rate_per_second is not None else None, policy_version=row.policy_version)
+
+    async def create_tenant(self, *, name: str, plan_id: UUID):
+        self._check_available()
+        from ratelimit.repositories import KeyConflictError, TenantRecord
+        plan = self.plans.get(plan_id)
+        if plan is None or not plan.is_active:
+            raise KeyConflictError
+        tenant_id = uuid.uuid4()
+        self.tenants[tenant_id] = StoredTenant(id=tenant_id, name=name, status="active", plan_id=plan_id)
+        return TenantRecord(id=tenant_id, name=name, status="active", plan_id=plan_id)
+
+    async def update_tenant(self, tenant_id: UUID, *, name: str | None = None, plan_id: UUID | None = None, status: str | None = None):
+        self._check_available()
+        from ratelimit.repositories import KeyConflictError, TenantRecord
+        row = self.tenants.get(tenant_id)
+        if row is None:
+            return None
+        if plan_id is not None:
+            plan = self.plans.get(plan_id)
+            if plan is None or not plan.is_active:
+                raise KeyConflictError
+            row.plan_id = plan_id
+        if name is not None:
+            row.name = name
+        if status is not None:
+            row.status = status
+        return TenantRecord(id=row.id, name=row.name, status=row.status, plan_id=row.plan_id)
+
+    async def get_api_key_owner(self, key_id: UUID):
+        self._check_available()
+        row = self.keys.get(key_id)
+        return (row.id, row.tenant_id) if row else None
+
+    def _override_record(self, row: StoredOverride):
+        from ratelimit.repositories import OverrideRecord
+        from decimal import Decimal
+        return OverrideRecord(id=row.id, owner_id=row.owner_id, route_id=row.route_id, algorithm=row.algorithm, limit_value=row.limit_value, window_seconds=row.window_seconds, capacity=row.capacity, refill_rate_per_second=Decimal(str(row.refill_rate_per_second)) if row.refill_rate_per_second is not None else None, policy_version=row.policy_version)
+
+    async def upsert_tenant_policy_override(self, *, tenant_id: UUID, route_id: str | None, policy: dict):
+        self._check_available()
+        if tenant_id not in self.tenants:
+            return None
+        key = (tenant_id, route_id)
+        existing = self.tenant_overrides.get(key)
+        if existing is None:
+            row = StoredOverride(id=uuid.uuid4(), owner_id=tenant_id, route_id=route_id, policy_version=1, **policy)
+            self.tenant_overrides[key] = row
+        else:
+            for k, v in policy.items():
+                setattr(existing, k, v)
+            existing.policy_version += 1
+            row = existing
+        return self._override_record(row)
+
+    async def delete_tenant_policy_override(self, *, tenant_id: UUID, route_id: str | None) -> bool:
+        self._check_available()
+        return self.tenant_overrides.pop((tenant_id, route_id), None) is not None
+
+    async def upsert_api_key_policy_override(self, *, key_id: UUID, route_id: str | None, policy: dict):
+        self._check_available()
+        if key_id not in self.keys:
+            return None
+        key = (key_id, route_id)
+        existing = self.key_overrides.get(key)
+        if existing is None:
+            row = StoredOverride(id=uuid.uuid4(), owner_id=key_id, route_id=route_id, policy_version=1, **policy)
+            self.key_overrides[key] = row
+        else:
+            for k, v in policy.items():
+                setattr(existing, k, v)
+            existing.policy_version += 1
+            row = existing
+        return self._override_record(row)
+
+    async def delete_api_key_policy_override(self, *, key_id: UUID, route_id: str | None) -> bool:
+        self._check_available()
+        return self.key_overrides.pop((key_id, route_id), None) is not None
+
+    async def get_effective_policy_inputs(self, *, tenant_id: UUID, route_id: str, api_key_id: UUID | None = None):
+        self._check_available()
+        from ratelimit.repositories import EffectivePolicyInputs, TenantRecord
+        from ratelimit.policies import policy_record_from_row
+        tenant = self.tenants.get(tenant_id)
+        if tenant is None:
+            return None
+        plan = self.plans.get(tenant.plan_id)
+        plan_record = policy_record_from_row(policy_id=plan.id, source="plan_default", scope=plan.scope, row=plan) if plan and plan.is_active else None
+        tenant_default = self.tenant_overrides.get((tenant_id, None))
+        tenant_route = self.tenant_overrides.get((tenant_id, route_id))
+        key_default = self.key_overrides.get((api_key_id, None)) if api_key_id else None
+        key_route = self.key_overrides.get((api_key_id, route_id)) if api_key_id else None
+        return EffectivePolicyInputs(
+            tenant=TenantRecord(id=tenant.id, name=tenant.name, status=tenant.status, plan_id=tenant.plan_id),
+            plan=plan_record,
+            tenant_override=policy_record_from_row(policy_id=tenant_default.id, source="tenant_override", scope="tenant", row=tenant_default) if tenant_default else None,
+            tenant_route_override=policy_record_from_row(policy_id=tenant_route.id, source="tenant_route_override", scope="tenant", row=tenant_route) if tenant_route else None,
+            api_key_override=policy_record_from_row(policy_id=key_default.id, source="api_key_override", scope="api_key", row=key_default) if key_default else None,
+            api_key_route_override=policy_record_from_row(policy_id=key_route.id, source="api_key_route_override", scope="api_key", row=key_route) if key_route else None,
+        )
 
     async def create_api_key(
         self,
