@@ -57,6 +57,10 @@ class RuntimeDependencies:
         except Exception:
             return False
 
+    @property
+    def redis_client(self) -> redis.Redis:
+        return self._redis
+
     async def aclose(self) -> None:
         try:
             await self._engine.dispose()

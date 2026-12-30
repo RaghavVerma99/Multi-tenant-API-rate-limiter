@@ -31,6 +31,16 @@ if sys.platform == "win32":
         return {"selector": asyncio.SelectorEventLoop}
 
 
+class FakeRedis:
+    def __init__(self, *, fail: bool = False):
+        self.fail = fail
+
+    async def eval(self, *args, **kwargs):
+        if self.fail:
+            raise RuntimeError('redis down')
+        raise NotImplementedError('set fail or use real redis')
+
+
 class FakeDependencies:
     """Stand-in for live PostgreSQL and Redis probes in unit tests."""
 
@@ -41,6 +51,7 @@ class FakeDependencies:
         redis: bool = True,
         raise_postgres: bool = False,
         raise_redis: bool = False,
+        redis_client=None,
     ) -> None:
         self.postgres = postgres
         self.redis = redis
@@ -48,6 +59,7 @@ class FakeDependencies:
         self.raise_redis = raise_redis
         self.calls = {"postgres": 0, "redis": 0}
         self.closed = False
+        self.redis_client = redis_client or FakeRedis(fail=False)
 
     async def check_postgres(self) -> bool:
         self.calls["postgres"] += 1

@@ -9,7 +9,7 @@ from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from .api import admin, health
+from .api import admin, health, v1
 from .config import Settings
 from .db import Database
 from .dependencies import DependencyChecks, RuntimeDependencies
@@ -64,4 +64,5 @@ def create_app(
     app.add_exception_handler(Exception, unhandled_error_handler)
     app.include_router(health.router)
     app.include_router(admin.router)
+    app.include_router(v1.router)
     return app
