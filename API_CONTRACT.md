@@ -18,7 +18,7 @@ Route IDs are `demo.resource`, `demo.weighted`, and `usage.read`. Algorithm IDs 
 {"error":{"code":"RATE_LIMITED","message":"Request quota exceeded","details":{"algorithm":"fixed_window","retry_after_seconds":12}}}
 ```
 
-Other API errors use the same envelope with codes such as `UNAUTHORIZED` (401), `TENANT_SUSPENDED` (403), `NOT_FOUND` (404), `VALIDATION_ERROR` (422), and `SERVICE_UNAVAILABLE` (503). Authentication failures do not distinguish unknown, expired, or revoked keys and never include key material or digests.
+Other API errors use the same envelope with codes such as `UNAUTHORIZED` (401), `TENANT_SUSPENDED` (403), `NOT_FOUND` (404), `PAYLOAD_TOO_LARGE` (413), `VALIDATION_ERROR` (422), and `SERVICE_UNAVAILABLE` (503). Authentication failures do not distinguish unknown, expired, or revoked keys and never include key material or digests.
 
 ## Admin routes
 
@@ -40,7 +40,7 @@ Update the assigned plan or tenant status (`active` or `suspended`). Response `2
 
 Issue a high-entropy tenant API key and return the secret once.
 
-Request body is optional: `{"name":"CI key","expires_at":"<optional RFC 3339 timestamp with timezone in the future>"}`. `name` defaults to `default` and is bounded to 100 characters. Request bodies are bounded and unknown fields are rejected.
+Request body is optional: `{"name":"CI key","expires_at":"<optional RFC 3339 timestamp with timezone in the future>"}`. `name` defaults to `default` and is bounded to 100 characters. Request bodies are capped at 16 KiB; oversized requests return 413 before endpoint handling. Unknown fields are rejected.
 
 Response `201` `{"id":"<key-id>","prefix":"rl_live_ab12","secret":"<shown-once>","status":"active"}`
 
@@ -127,6 +127,7 @@ All protected routes fail closed with 503 when Redis is unavailable. V1 has no p
 | 403 | Valid tenant key belongs to a suspended tenant |
 | 404 | Resource absent or intentionally hidden across tenant boundaries |
 | 409 | Conflicting update or weighted route used with a non-token-bucket policy |
+| 413 | Request body exceeds the configured size limit |
 | 422 | Invalid request or policy parameters, including cost greater than bucket capacity |
 | 429 | Quota exceeded |
 | 500 | Unexpected application failure |

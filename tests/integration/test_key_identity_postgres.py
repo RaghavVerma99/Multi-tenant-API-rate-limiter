@@ -56,7 +56,17 @@ async def test_issue_authenticate_revoke_against_postgres() -> None:
     try:
         await database.create_schema()
         async with database.session_factory() as session:
-            session.add(Plan(id=plan_id, name=f"it-plan-{suffix}", is_active=True))
+            session.add(
+                Plan(
+                    id=plan_id,
+                    name=f"it-plan-{suffix}",
+                    is_active=True,
+                    scope="tenant",
+                    algorithm="fixed_window",
+                    limit_value=60,
+                    window_seconds=60,
+                )
+            )
             await session.flush()
             session.add_all(
                 [

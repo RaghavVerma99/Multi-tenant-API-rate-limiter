@@ -100,9 +100,38 @@ async def test_unknown_route_and_wrong_method_use_standard_envelope(api_client) 
 
     assert wrong_method.status_code == 405
     assert wrong_method.headers["cache-control"] == "no-store"
+    assert "GET" in {
+        method.strip() for method in wrong_method.headers["allow"].split(",")
+    }
     assert wrong_method.json() == {
         "error": {"code": "METHOD_NOT_ALLOWED", "message": "Method not allowed"}
     }
 
     assert "detail" not in missing.text
     assert "detail" not in wrong_method.text
+
+
+async def test_unexpected_errors_use_neutral_envelope_without_reflection(
+    api_app,
+) -> None:
+    @api_app.get("/_test/boom")
+    async def boom() -> None:
+        raise RuntimeError("sensitive-token-value postgresql://user:secret@hidden/db")
+
+    transport = httpx.ASGITransport(app=api_app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://testserver"
+    ) as http_client:
+        response = await http_client.get("/_test/boom")
+
+    assert response.status_code == 500
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json() == {
+        "error": {
+            "code": "INTERNAL_SERVER_ERROR",
+            "message": "Internal server error",
+        }
+    }
+    assert "sensitive-token-value" not in response.text
+    assert "postgresql://" not in response.text
+    assert "detail" not in response.text
