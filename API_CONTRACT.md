@@ -6,7 +6,7 @@ This is the v1 contract. Keep route IDs, status codes, and error shapes stable o
 
 Tenant requests send `X-API-Key: <one-time-issued-secret>`. PostgreSQL key status is checked on every request. Unknown, expired, and revoked keys return 401. A valid key belonging to a suspended tenant returns 403.
 
-Admin requests send `Authorization: Bearer <ADMIN_API_KEY>`. This is one high-entropy secret supplied through environment configuration and compared in constant time. Missing or invalid credentials return 401. V1 has no operator identity or role model. Plans are seeded and read-only over HTTP.
+Admin requests send `Authorization: Bearer <ADMIN_API_KEY>`. This is one high-entropy secret supplied through environment configuration and compared in constant time. Missing or invalid credentials return 401. V1 has no operator identity or role model. Plans are seeded and read-only over HTTP; `GET /admin/v1/plans` lists them without exposing secrets.
 
 Effective-policy precedence is `route-specific API-key override → API-key override → route-specific tenant override → tenant override → plan default`. There is no service-default fallback. The plan default chooses tenant or API-key scope. Tenant overrides always use tenant scope. API-key overrides always use API-key scope. Overrides may change algorithm and quota values but cannot change scope. Every active tenant must have an active plan with a valid default policy.
 
@@ -50,9 +50,13 @@ The `secret` value is the complete one-time `X-API-Key` value. The database stor
 
 Revoke a key. Return `204` only after the database transaction commits. Because key status is checked on every request, revocation applies to the next request after commit. Revoking an already revoked key returns 204; an unknown key returns 404.
 
+### `GET /admin/v1/plans`
+
+List seeded plans read-only. Response `200` contains each plan's `id`, `name`, `is_active`, `scope`, `algorithm`, `version`, and bounded `quota` object. No secrets are exposed.
+
 ### `PUT /admin/v1/tenants/{tenant_id}/policy`
 
-Create or replace the tenant override. Optional `route_id` selects a route-specific override. Tenant overrides always have tenant scope.
+Create or replace the tenant override. Optional `route_id` selects a route-specific override. Tenant overrides always have tenant scope. Updating an existing override increments its `version`; deleting and recreating creates a new policy `id` with version `1`. The policy ID and version are part of the Redis limiter key, so an update starts fresh algorithm state and older versions expire with their normal TTLs.
 
 ### `DELETE /admin/v1/tenants/{tenant_id}/policy?route_id=...`
 
@@ -60,7 +64,7 @@ Clear the selected tenant override. Omit `route_id` to clear the tenant-wide ove
 
 ### `PUT /admin/v1/keys/{key_id}/policy`
 
-Create or replace the API-key override. Optional `route_id` selects a route-specific override. API-key overrides always have key scope.
+Create or replace the API-key override. Optional `route_id` selects a route-specific override. API-key overrides always have key scope. Versioning matches tenant overrides.
 
 ### `DELETE /admin/v1/keys/{key_id}/policy?route_id=...`
 
@@ -68,7 +72,7 @@ Clear the selected API-key override. Omit `route_id` to clear the key-wide overr
 
 ### `GET /admin/v1/tenants/{tenant_id}/effective-policy?route_id=demo.resource&api_key_id=<key-uuid>`
 
-`api_key_id` is optional. When present, verify that the key belongs to the path tenant before resolving the key-specific precedence chain. Return the selected policy ID, source level, algorithm, scope, bounded quota values, and policy version. This is an operator diagnostic and never returns secrets.
+`api_key_id` is optional. When present, verify that the key belongs to the path tenant before resolving the key-specific precedence chain. Return the selected policy ID, source level, algorithm, scope, bounded quota values, and policy version. This is an operator diagnostic and never returns secrets. Missing or inactive plan configuration returns 503.
 
 ## Tenant routes
 
@@ -78,14 +82,16 @@ Protected low-cost endpoint. Consumes one request unit from its resolved policy 
 
 ### `POST /v1/demo/weighted`
 
-Protected weighted endpoint that simulates AI usage without calling a model provider. Request `{"estimated_tokens":1200}`. Only supported when the effective algorithm is `token_bucket`. The integer cost must be from 1 through 10,000. A cost above bucket capacity returns `422` before Redis is touched. A non-token-bucket effective policy returns `409` with code `POLICY_UNSUPPORTED`.
+Protected weighted endpoint that simulates AI usage without calling a model provider. Request `{"estimated_tokens":1200}`. Only supported when the effective algorithm is `token_bucket`. The integer cost must be from 1 through the request schema maximum of 100,000 and no greater than the configured `MAX_WEIGHTED_COST` (default 10,000; maximum 100,000). A configured-bound violation returns `422` with code `VALIDATION_ERROR`; a cost above bucket capacity returns `422` before Redis is touched. A non-token-bucket effective policy returns `409` with code `POLICY_UNSUPPORTED`.
 
 ### `GET /v1/usage`
 
-Tenant-key authenticated and charged one request unit under route ID `usage.read`. On success, return current limiter state after this request's own decision. This endpoint is not historical billing data. Example:
+Tenant-key authenticated and charged one request unit under route ID `usage.read` under that route's resolved effective policy. This route is self-limiting: it can use tenant, tenant-route, API-key, or API-key-route overrides (including a route-specific `usage.read` override), and if the caller is already at the `usage.read` quota the response is `429` with a retry hint rather than a snapshot. It never consumes quota from `demo.resource` or `demo.weighted`, and a tenant-scoped quota shared across multiple keys is reported against the authenticated tenant.
+
+On success, return current limiter state after this request's own decision. This endpoint is not historical billing data. Example:
 
 ```json
-{"tenant_id":"<tenant-id>","route_id":"usage.read","algorithm":"fixed_window","scope":"tenant","policy_source":"plan_default","observed_at":"2026-12-28T12:00:00Z","window_seconds":60,"limit":20,"used":4,"remaining":16,"reset_after_seconds":23}
+{"tenant_id":"<tenant-id>","route_id":"usage.read","algorithm":"fixed_window","scope":"tenant","policy_source":"plan_default","policy_version":1,"observed_at":"2026-12-28T12:00:00Z","window_seconds":60,"limit":20,"used":4,"remaining":16,"reset_after_seconds":23}
 ```
 
 Token-bucket state uses `capacity`, `available_tokens`, and `refill_rate_per_second` instead of `used` and `remaining`. Do not expose another tenant's activity, raw API keys, Redis keys, or internal secrets. Redis state expires with its algorithm state and is not durable history.
@@ -108,7 +114,14 @@ Response `503`: `{"status":"not_ready","dependencies":{"postgres":"unavailable",
 
 ### `GET /metrics`
 
-Prometheus text format, protected by the admin bearer credential. Labels must have bounded cardinality and must not include tenant ID, API-key ID, or arbitrary route values.
+Prometheus text exposition format, protected by the admin bearer credential; missing or invalid credentials return `401`. Response sets `Cache-Control: no-store`. Labels have bounded cardinality and never include tenant ID, API-key ID, raw keys, arbitrary route values, or client addresses. Metric families:
+
+- `rate_limit_decisions_total{algorithm,outcome}` — `algorithm` is one of the three bounded identifiers or `unknown`; `outcome` is `allowed`, `denied`, or `error`.
+- `rate_limit_decision_duration_seconds{algorithm}` — histogram covering effective-policy resolution and the Redis limiter decision, with buckets from 0.5 ms to 2.5 s.
+- `rate_limit_redis_errors_total{operation}` — currently `operation="eval"` (unexpected values map to `other`).
+- `rate_limit_policy_resolution_errors_total{reason}` — `database_unavailable` or `missing_policy` (unexpected values map to `other`).
+
+Metrics are in-process aggregates and reset on process restart. A Redis failure records both a decision with outcome `error` and a Redis error counter increment before the protected route returns `503`.
 
 ## Rate-limit behavior
 

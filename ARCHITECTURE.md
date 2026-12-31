@@ -27,7 +27,7 @@ A quota decision is one Redis operation from the application's perspective. A sc
 5. Build Redis keys from tenant UUID, effective quota scope, route ID, policy ID, version, and algorithm state. Tenant-scoped keys omit API-key UUID so a tenant's keys aggregate.
 6. Call the selected Lua script once for the effective policy.
 7. If allowed, call the protected route. If denied, return 429.
-8. Emit bounded-cardinality metrics and `Retry-After` on denial.
+8. Emit bounded-cardinality decision/error metrics and `Retry-After` on denial. Decision duration spans policy resolution plus the Redis decision.
 
 Authentication precedes quota decisions so an invalid key cannot consume a valid tenant's quota. Admin operations use a separate high-entropy environment credential. A separate IP limiter for authentication and admin routes is deferred.
 
@@ -138,7 +138,7 @@ rl:{t:<tenant-uuid>}:scope:k:<api-key-uuid>:route:<route-id>:policy:<policy-id>:
 
 State stores available tokens and the last refill time. The script calculates refill from Redis time, caps at capacity, and consumes one or more tokens only when available. Capacity controls the maximum accumulated burst. Refill controls the long-term rate.
 
-Weighted requests are supported only by `POST /v1/demo/weighted` when the effective algorithm is `token_bucket`. `estimated_tokens` must be an integer from 1 through 10,000. Cost above capacity returns 422 before Redis is touched. A non-token-bucket effective policy returns 409 `POLICY_UNSUPPORTED`. The demonstration does not call an external model.
+Weighted requests are supported only by `POST /v1/demo/weighted` when the effective algorithm is `token_bucket`. `estimated_tokens` must be an integer from 1 through the schema maximum of 100,000 and no greater than the configured `MAX_WEIGHTED_COST` (default 10,000, maximum 100,000). Cost above capacity returns 422 before Redis is touched. A non-token-bucket effective policy returns 409 `POLICY_UNSUPPORTED`. The demonstration does not call an external model.
 
 Canonical tenant-scoped key:
 
@@ -154,7 +154,9 @@ rl:{t:<tenant-uuid>}:scope:k:<api-key-uuid>:route:<route-id>:policy:<policy-id>:
 
 ### 5.4 Atomicity and Redis Cluster
 
-Lua runs as one atomic Redis operation. Keep script work bounded. For Redis Cluster, all keys used by one script must share a hash slot. All canonical keys use `{t:<tenant-uuid>}` as the hash tag. Tenant-scoped keys omit API-key UUID. Key-scoped keys include `scope:k:<api-key-uuid>` after the hash tag.
+Lua runs as one atomic Redis operation. Keep script work bounded. Each release-1 script operates on a single canonical key, and all canonical keys use `{t:<tenant-uuid>}` as the hash tag. Tenant-scoped keys omit API-key UUID. Key-scoped keys include `scope:k:<api-key-uuid>` after the hash tag, so a tenant and all its keys map to one hash slot. The policy ID and version are part of every key: updating an override increments its version and yields a fresh key, while old-version keys expire by TTL and are never reused.
+
+Redis Cluster is not deployed or validated in this repository. The key layout is designed to be slot-compatible for a future cluster deployment, but key inspection alone is not proof of cluster compatibility; no cluster integration tests were executed. A Redis Cluster deployment would still need single-node/primary access, cluster-aware client configuration, and explicit tests before claiming support.
 
 ## 6. HTTP behavior and retry hints
 
@@ -182,15 +184,16 @@ All protected routes fail closed with 503 when Redis is unavailable. V1 has no p
 
 ## 8. Metrics and usage
 
-Suggested service metrics:
+Implemented service metrics exposed by the admin-authenticated `GET /metrics` endpoint:
 
-- `rate_limit_decisions_total{algorithm,outcome}`
-- `rate_limit_decision_duration_seconds{algorithm}` histogram
-- `rate_limit_redis_errors_total{operation}`
-- `rate_limit_policy_resolution_errors_total{reason}`
-- `rate_limit_active_policy_count{algorithm}` gauge
+- `rate_limit_decisions_total{algorithm,outcome}` where `algorithm` is bounded to the three algorithm IDs (or `unknown`) and `outcome` is `allowed`, `denied`, or `error`
+- `rate_limit_decision_duration_seconds{algorithm}` histogram covering policy resolution plus the Redis decision
+- `rate_limit_redis_errors_total{operation="eval"}`
+- `rate_limit_policy_resolution_errors_total{reason}` with bounded reasons `database_unavailable` and `missing_policy`
 
-Do not put tenant ID, API-key ID, arbitrary route, or raw client address in Prometheus labels. `GET /v1/usage` is charged one request unit under route ID `usage.read`. It reports current state after its own successful decision, not durable history. Fixed-window and sliding-window policies report `used` and `remaining`. Token bucket reports `capacity`, `available_tokens`, and `refill_rate_per_second` because its tokens may represent weighted cost, not request count.
+A Redis failure increments both the `error` decision outcome and the Redis error counter before returning 503. Metrics use an app-scoped Prometheus registry so tests and service instances do not leak into a global default registry. Do not put tenant ID, API-key ID, arbitrary route, or raw client address in Prometheus labels. Metrics are process-local aggregates that reset on restart; an active-policy gauge is not implemented.
+
+`GET /v1/usage` is charged one request unit under route ID `usage.read` under that route's own effective policy. It is self-limiting and can be overridden like any other route; if the caller is at quota it returns 429 instead of a snapshot. Because a tenant-wide override applies to `usage.read` as well as `demo.resource` and `demo.weighted`, operators should account for the usage route when setting a very small shared tenant quota. The endpoint reports current state after its own successful decision, not durable history. Fixed-window and sliding-window policies report `used` and `remaining`. Token bucket reports `capacity`, `available_tokens`, and `refill_rate_per_second` because its tokens may represent weighted cost, not request count.
 
 ## 9. Failure and recovery cases
 
@@ -215,4 +218,6 @@ Admin endpoints use one high-entropy `ADMIN_API_KEY` supplied through environmen
 
 Production Lua scripts always use Redis `TIME`. Tests do not pass an injected clock into production scripts. Seed Redis counters, sorted-set events, and bucket state relative to the current Redis time. Test pure retry and arithmetic functions separately with injected timestamps. This keeps test controls out of the production request path.
 
-Local development uses FastAPI, PostgreSQL, and Redis via Docker Compose. Release 1 includes a reproducible local benchmark script using existing `httpx` against one Redis instance. A cloud deployment and benchmark against a named managed Redis topology are optional follow-up work. Start with a single region. Cross-region quotas need a different consistency and latency design.
+Local development uses FastAPI, PostgreSQL, and Redis via Docker Compose. The production-style `Dockerfile` is multi-stage, installs into `/opt/venv`, runs as non-root UID/GID 10001, copies no `.env`, uses a `/readyz` container healthcheck, and relies on FastAPI lifespan plus Uvicorn's graceful-shutdown timeout to close clients. Compose defines PostgreSQL, Redis, and the API on a private network with loopback-only published ports, healthchecks, `depends_on` healthy conditions, and a named PostgreSQL data volume. Seeding remains an explicit `python -m ratelimit.seed` step.
+
+Release 1 includes `scripts/benchmark.py`, a reproducible local benchmark using asyncio and existing `httpx` against one API process and one Redis instance. It creates an isolated tenant/override per algorithm, records configuration separately from measurements, reports throughput, p50/p95/p99 HTTP-request latency, allowed/denied/error totals, Redis error counters from `/metrics`, Redis memory observations, and a correctness comparison against an independent reference model. A cloud deployment and benchmark against a named managed Redis topology are optional follow-up work. Start with a single region. Cross-region quotas need a different consistency and latency design.

@@ -170,3 +170,43 @@ rl:{t:<tenant-uuid>}:scope:k:<api-key-uuid>:route:<route-id>:policy:<policy-id>:
 **Reason**  This provides the persistent control-plane foundation required before Redis limiter enforcement (M3+) while preserving the "plans seeded/read-only over HTTP" contract and fail-closed behavior for missing/invalid policy configuration.
 
 **Trade-off**  Schema bootstrap still uses SQLAlchemy metadata create-all (no migration framework). Existing databases created before M2 need a manual migration/rebuild to pick up new columns/tables. The seed command creates only demo plans (`starter`, `growth`) and does not provide a general plan-admin API.
+
+## D21 — App-scoped Prometheus registry and bounded metric families
+
+**Decision**  Use `prometheus-client` with an app-scoped `CollectorRegistry` and expose `GET /metrics` only with the admin bearer credential. Emit `rate_limit_decisions_total{algorithm,outcome}` (`allowed`/`denied`/`error`), `rate_limit_decision_duration_seconds{algorithm}` (policy resolution plus Redis decision), `rate_limit_redis_errors_total{operation="eval"}`, and `rate_limit_policy_resolution_errors_total{reason}` (`database_unavailable`/`missing_policy`). Map unexpected label values to bounded fallbacks and never label by tenant, key, route, or client IP. A Redis failure increments both the error decision outcome and the Redis error counter before returning 503.
+
+**Reason**  Operators need bounded-cardinality decision, latency, and dependency-failure visibility without leaking tenant activity or allowing label-cardinality growth. An app-scoped registry avoids cross-app leakage in tests and repeated app factories.
+
+**Trade-off**  Metrics are process-local and reset on restart, so they cannot replace durable per-tenant usage or billing. No active-policy gauge is implemented.
+
+## D22 — Configurable weighted cost bound and read-only plan listing
+
+**Decision**  Bound `/v1/demo/weighted` `estimated_tokens` by a request-schema maximum of 100,000 and an environment-configurable `MAX_WEIGHTED_COST` (default 10,000, maximum 100,000). Values above the configured bound return 422 before Redis. Add admin-authenticated `GET /admin/v1/plans` so operators and the benchmark can discover seeded plans without direct database access.
+
+**Reason**  The weighted route should accept large enough costs for realistic token-bucket demos while remaining bounded per deployment. Read-only plan listing supports repeatable setup without making plans mutable over HTTP.
+
+**Trade-off**  Deployments must set `MAX_WEIGHTED_COST` deliberately if 10,000 does not fit their workload. Plan administration still happens through seed code/database changes rather than an HTTP API.
+
+## D23 — Policy version changes start fresh Redis state
+
+**Decision**  Keep the policy ID and version in every canonical Redis limiter key. Updating an existing override increments `policy_version`; deleting and recreating creates a new policy identity at version 1. Effective-policy diagnostics and `/v1/usage` expose the applied version. Old-version keys expire with their normal algorithm TTL and are not deleted synchronously on update.
+
+**Reason**  A policy update should not inherit counters, sorted-set events, or token-bucket state from different algorithm parameters. Versioned keys make the transition deterministic while preserving atomic single-key Lua decisions.
+
+**Trade-off**  Until old keys expire, Redis can briefly hold state for superseded policy versions. This is bounded by algorithm TTLs and avoids cross-key deletion work on the control-plane path.
+
+## D24 — Benchmark correctness and measurement boundaries
+
+**Decision**  `scripts/benchmark.py` creates an isolated tenant and tenant-wide override per algorithm through the admin API and runs an asyncio/httpx HTTP workload. It records configuration separately from measured results and writes no admin key, tenant secret, or Redis URL. Latency is measured per HTTP request from the client with nearest-rank percentiles. Correctness compares allowed/denied/error totals with an independent reference model: exact count for fixed/sliding windows when the run fits inside one window, and a capacity-plus-elapsed-refill range for token buckets. Redis memory/version observations are optional and require a Redis URL.
+
+**Reason**  The benchmark must be repeatable, cannot fabricate results, and needs to distinguish client-observed HTTP latency from Redis script execution time. An independent reference check catches broken limiter behavior during load.
+
+**Trade-off**  Local single-instance measurements are not managed or clustered production numbers. The reference model assumes a single fresh tenant/route state per run and does not model multiple tenants competing for Redis resources.
+
+## D25 — Production-style image and Compose API service
+
+**Decision**  Add a multi-stage `Dockerfile` based on `python:3.12-slim` that installs into `/opt/venv`, copies only the virtual environment into the runtime stage, runs as non-root `app` (UID/GID 10001), bakes no secrets, uses a `/readyz` healthcheck, and starts Uvicorn with a graceful-shutdown timeout. Extend `docker-compose.yml` with an `api` service that builds the image, connects to Compose service names `postgres` and `redis`, requires `ADMIN_API_KEY`/passwords with no defaults, waits for dependency healthchecks, publishes only loopback host ports, and keeps the named PostgreSQL volume. Keep `python -m ratelimit.seed` explicit.
+
+**Reason**  This provides a deployable local/production-style topology with clear startup dependencies, health signals, persistence, and secret handling, while preserving local host-run workflows that use `.env` URLs.
+
+**Trade-off**  The image does not run schema migrations; bootstrap remains `python -m ratelimit.db`/`ratelimit.seed`. Compose embeds passwords in connection URLs, so URL-safe secret values or appropriate escaping are required. Docker build/Compose execution was not validated in an environment without a Docker CLI; `DEPLOYMENT.md` records the exact commands to run when Docker is available.

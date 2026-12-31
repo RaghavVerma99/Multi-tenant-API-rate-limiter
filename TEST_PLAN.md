@@ -61,17 +61,26 @@ Use Redis server time inside production scripts. Keep tests deterministic withou
 - An allowed request reaches the protected endpoint.
 - The single resolved effective policy is applied at the documented tenant or API-key scope.
 - Tenant-scoped quotas aggregate requests across multiple keys. API-key overrides remain isolated to that key.
-- The weighted route accepts only token-bucket policy, rejects unsupported algorithms with 409, and rejects cost above bucket capacity with 422 before Redis mutation.
-- `GET /v1/usage` consumes one request unit under the effective policy and reports post-decision state.
-- Operator routes and `/metrics` require the single configured admin credential. Missing or invalid credentials return 401.
+- Policy overrides increment policy version on update, start fresh Redis state under the new versioned key, and route-specific overrides do not affect other routes. Effective-policy diagnostics, `/v1/usage`, and plan listing agree on policy source/scope/version/quota without exposing secrets.
+- The weighted route accepts only token-bucket policy, rejects unsupported algorithms with 409, rejects cost above the configured `MAX_WEIGHTED_COST` bound or bucket capacity with 422 before Redis mutation.
+- `GET /v1/usage` consumes one request unit under its own effective policy, reports post-decision state including `policy_version`, and returns 429 instead of a snapshot when that route is at quota.
+- Operator routes and `/metrics` require the single configured admin credential. Missing or invalid credentials return 401. Metric labels remain bounded and exclude secrets/tenant/key identifiers.
 - `/healthz` reports process liveness. `/readyz` checks Redis and PostgreSQL without exposing secrets.
 
 ### Failure-injection tests
 
-- Redis connection refusal on protected routes always returns 503 and records a dependency metric. Release 1 has no fail-open route.
-- PostgreSQL failure during API-key lookup cannot produce an allowed request.
-- Script timeout returns a dependency error without logging secret values.
+- Redis connection refusal on every protected route (`demo.resource`, `demo.weighted`, `usage.read`) returns 503, `/readyz` reports Redis unavailable, and the service records `rate_limit_redis_errors_total` and an `error` decision. Release 1 has no fail-open route.
+- Injected Redis timeout/connection errors on a live Redis client return 503, increment dependency metrics, and the next request recovers when Redis is available again without process restart.
+- PostgreSQL failure during API-key lookup cannot produce an allowed request; missing/inactive plan configuration fails closed with 503 and records a policy-resolution error.
 - Key revocation takes effect on the next request after the PostgreSQL transaction commits.
+- Unit tests cover Redis failure metric/error behavior with scripted clients; integration tests cover real Redis failure/recovery.
+
+### Deployment and benchmark checks
+
+- Static unit contract tests check `Dockerfile` (multi-stage, non-root, no baked secrets, healthcheck, graceful shutdown), `.dockerignore` secret exclusions, `docker-compose.yml` service/healthcheck/depends-on/volume/loopback requirements, and `.env.example` empty secret placeholders.
+- Benchmark helper unit tests cover percentile arithmetic, URL redaction, policy bounds, correctness reference checks, and metrics parsing.
+- Actual Docker image build, `docker compose up`, and container smoke tests require a Docker CLI; if unavailable, record that limitation and run the documented commands in `DEPLOYMENT.md` on a Docker-capable host.
+- Redis Cluster integration tests require cluster infrastructure; key-format slot compatibility is inspected in unit tests, but cluster behavior is not claimed without executing cluster tests.
 
 ## Benchmark method
 
@@ -110,11 +119,12 @@ Do not compare results from different hardware or regions without labeling the d
 
 ## Acceptance checklist
 
-- [ ] Every algorithm passes boundary and concurrency tests.
-- [ ] Tenant isolation tests pass with two or more tenants.
-- [ ] 429 body and `Retry-After` match the contract.
-- [ ] Secret-handling checks show no API-key plaintext in persistence or logs.
-- [ ] Redis and PostgreSQL fault tests match the documented behavior.
-- [ ] Load tests produce saved, reproducible output.
-- [ ] OpenAPI docs include auth, response, and error definitions.
-- [ ] Project README claims match observed results.
+- [x] Every algorithm passes boundary and concurrency tests (fixed window, sliding window log, token bucket, including weighted concurrency).
+- [x] Tenant isolation tests pass with two or more tenants and multiple keys.
+- [x] 429 body and `Retry-After` match the contract.
+- [x] Secret-handling checks show no API-key plaintext in persistence or logs; metrics tests check no secret/tenant/key labels.
+- [x] Redis and PostgreSQL fault tests match the documented behavior.
+- [x] Load tests produce saved, reproducible structured output (run locally against isolated PostgreSQL/Redis; Docker-hosted results still require Docker).
+- [ ] OpenAPI docs include auth, response, and error definitions (error models are declared on admin/health/metrics routes; verify generated OpenAPI completeness before publishing).
+- [x] Project README claims match observed results.
+- [ ] Docker image build and Compose smoke tests executed (blocked where Docker CLI is unavailable; static contract tests pass).

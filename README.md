@@ -70,9 +70,13 @@ Deferred until the core works:
 - Adaptive limits driven by AI or traffic forecasts
 - A general-purpose policy language
 
-## Local run (M1 skeleton)
+## Local run
 
-M1 includes the settings, FastAPI app, health endpoints, and local dependency services. M2 adds the control-plane foundation: tenant creation/update, API-key issuance/revocation, plan seeding, policy overrides, and effective-policy inspection. Rate-limiting enforcement arrives in later milestones.
+The service implements the full release-1 path: PostgreSQL control plane and
+identity, policy resolution with overrides, atomic Redis Lua decisions for the
+three algorithms, weighted token-bucket requests, tenant usage, admin-protected
+Prometheus metrics, failure-injection tests, a repeatable benchmark, and a
+production-style container/Compose definition.
 
 ```text
 1. Create and activate a Python 3.12+ virtual environment.
@@ -86,12 +90,90 @@ M1 includes the settings, FastAPI app, health endpoints, and local dependency se
 9. Run pytest. Live integration tests also need RUN_INTEGRATION=1 and running services.
 ```
 
+The `--loop ratelimit.loop:selector_loop_factory` flag is required on Windows
+because psycopg async requires a selector loop there; it is harmless on Linux.
+
+## Docker Compose and deployment
+
+To run the complete local stack (PostgreSQL, Redis, and the API image) with
+loopback-only published ports, healthchecks, startup dependencies, and a
+persistent PostgreSQL volume:
+
+```powershell
+Copy-Item .env.example .env
+# Set ADMIN_API_KEY, POSTGRES_PASSWORD, and REDIS_PASSWORD locally.
+docker compose build
+docker compose up -d
+docker compose run --rm api python -m ratelimit.seed
+```
+
+Then check `GET /healthz`, `GET /readyz`, admin routes, `GET /metrics` with the
+admin bearer credential, and stop with `docker compose down`. See
+[DEPLOYMENT.md](DEPLOYMENT.md) for exact smoke-test commands, the production
+image details (multi-stage, non-root, no baked secrets, graceful shutdown), and
+the deployment/security checklist.
+
+## Tenant usage behavior
+
+`GET /v1/usage` is a protected route with route ID `usage.read`. It is charged
+one request unit under its own effective policy before returning current
+limiter state after that decision. Because it is a normal route for policy
+resolution, tenants or operators can configure a tenant-wide override, a
+route-specific `usage.read` override, or an API-key override, and the response
+reports the applied `algorithm`, `scope`, `policy_source`, and `policy_version`.
+A tenant at its `usage.read` quota receives `429` with a retry hint instead of a
+snapshot. Usage reflects the short-lived Redis algorithm state for that route;
+it is not durable billing history and does not include another tenant's data.
+
+## Service metrics
+
+`GET /metrics` returns Prometheus text exposition format and requires the same
+`Authorization: Bearer <ADMIN_API_KEY>` credential as admin routes; missing or
+invalid credentials return `401`. Implemented metric families are:
+
+- `rate_limit_decisions_total{algorithm,outcome}` with `outcome` in
+  `allowed`, `denied`, `error`
+- `rate_limit_decision_duration_seconds{algorithm}` histogram covering policy
+  resolution plus the Redis limiter decision
+- `rate_limit_redis_errors_total{operation="eval"}`
+- `rate_limit_policy_resolution_errors_total{reason}` with bounded reasons
+  `database_unavailable` and `missing_policy`
+
+Labels never include tenant IDs, API-key IDs, arbitrary route strings, or raw
+keys. Metrics are process-local aggregates that reset when an API process
+restarts; use tenant `/v1/usage` for tenant-scoped current state.
+
+## Benchmark
+
+`scripts/benchmark.py` uses asyncio and the existing `httpx` dependency. It
+creates an isolated benchmark tenant and policy override per algorithm through
+the admin API, sends a configurable steady or burst workload, compares observed
+allowed/denied totals with an independent reference model, and can write a
+structured JSON report. Topology, policy, concurrency, and request volume are
+recorded separately from measured results. The report never contains admin
+credentials, tenant API keys, or Redis URLs.
+
+```powershell
+python scripts/benchmark.py --base-url http://127.0.0.1:8000 `
+  --concurrency 16 --requests 300 --output benchmark-resource.json
+python scripts/benchmark.py --base-url http://127.0.0.1:8000 `
+  --route demo.weighted --algorithm token_bucket --weighted-cost 2 `
+  --concurrency 16 --requests 300 --output benchmark-weighted.json
+```
+
+`ADMIN_API_KEY` is read from the environment by default. Latency is measured
+per HTTP request from the client (full application path, not just the Lua call),
+with nearest-rank percentiles. Results from a local run are specific to that
+machine and single Redis instance; do not treat them as managed or clustered
+production numbers.
+
 ## Documentation map
 
 - [Blueprint and milestones](BLUEPRINT.md)
 - [Architecture and algorithm details](ARCHITECTURE.md)
 - [API contract](API_CONTRACT.md)
 - [Test and evaluation plan](TEST_PLAN.md)
+- [Deployment, Compose, and security checklist](DEPLOYMENT.md)
 - [Agent working instructions](AGENTS.md)
 - [Architecture decisions](DECISIONS.md)
 - [End-to-end AI prompts](PROMPTS.md)
