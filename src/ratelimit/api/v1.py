@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..auth import AuthenticatedKey, get_authenticated_key
+from ..config import MAX_WEIGHTED_COST_LIMIT
 from ..enforcement import enforce_rate_limit, rate_limited_response
 from ..errors import ApiError
 
@@ -17,7 +18,7 @@ router = APIRouter(prefix="/v1")
 class WeightedRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    estimated_tokens: int = Field(ge=1, le=10_000)
+    estimated_tokens: int = Field(ge=1, le=MAX_WEIGHTED_COST_LIMIT)
 
 
 def _request_context(request: Request):
@@ -28,7 +29,8 @@ def _request_context(request: Request):
     redis_client = getattr(dependencies, "redis_client", None)
     if redis_client is None:
         raise ApiError(503, "SERVICE_UNAVAILABLE", "Redis unavailable")
-    return repository, redis_client
+    service_metrics = getattr(request.app.state, "metrics", None)
+    return repository, redis_client, service_metrics, request.app.state.settings
 
 
 @router.get("/demo/resource")
@@ -36,7 +38,7 @@ async def demo_resource(
     request: Request,
     identity: AuthenticatedKey = Depends(get_authenticated_key),
 ):
-    repository, redis_client = _request_context(request)
+    repository, redis_client, service_metrics, _settings = _request_context(request)
     result = await enforce_rate_limit(
         repository=repository,
         redis_client=redis_client,
@@ -44,6 +46,7 @@ async def demo_resource(
         api_key_id=identity.key_id,
         route_id="demo.resource",
         cost=1,
+        metrics=service_metrics,
     )
     if not result.decision.allowed:
         return rate_limited_response(result.decision)
@@ -56,7 +59,9 @@ async def demo_weighted(
     request: Request,
     identity: AuthenticatedKey = Depends(get_authenticated_key),
 ):
-    repository, redis_client = _request_context(request)
+    repository, redis_client, service_metrics, settings = _request_context(request)
+    if payload.estimated_tokens > settings.max_weighted_cost:
+        raise ApiError(422, "VALIDATION_ERROR", "Request validation failed")
     result = await enforce_rate_limit(
         repository=repository,
         redis_client=redis_client,
@@ -64,6 +69,7 @@ async def demo_weighted(
         api_key_id=identity.key_id,
         route_id="demo.weighted",
         cost=payload.estimated_tokens,
+        metrics=service_metrics,
     )
     if not result.decision.allowed:
         return rate_limited_response(result.decision)
@@ -75,7 +81,7 @@ async def usage(
     request: Request,
     identity: AuthenticatedKey = Depends(get_authenticated_key),
 ):
-    repository, redis_client = _request_context(request)
+    repository, redis_client, service_metrics, _settings = _request_context(request)
     result = await enforce_rate_limit(
         repository=repository,
         redis_client=redis_client,
@@ -83,6 +89,7 @@ async def usage(
         api_key_id=identity.key_id,
         route_id="usage.read",
         cost=1,
+        metrics=service_metrics,
     )
     if not result.decision.allowed:
         return rate_limited_response(result.decision)
@@ -93,6 +100,7 @@ async def usage(
         "algorithm": result.policy.algorithm,
         "scope": result.policy.scope,
         "policy_source": result.policy.source,
+        "policy_version": result.policy.version,
         "observed_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
     }
     body.update(result.decision.usage_state())

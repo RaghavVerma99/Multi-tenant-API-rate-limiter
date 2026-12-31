@@ -84,6 +84,33 @@ def test_settings_rejects_invalid_url_scheme_without_echoing_value(
     assert bad_value not in message
 
 
+def test_settings_default_max_weighted_cost_is_10000() -> None:
+    settings = Settings.from_env(_VALID_ENV)
+
+    assert settings.max_weighted_cost == 10_000
+
+
+def test_settings_reads_custom_max_weighted_cost() -> None:
+    env = dict(_VALID_ENV, MAX_WEIGHTED_COST="250")
+
+    assert Settings.from_env(env).max_weighted_cost == 250
+
+
+@pytest.mark.parametrize("bad_value", ["0", "-1", "100001", "not-an-int"])
+def test_settings_rejects_invalid_max_weighted_cost_without_echoing_value(
+    bad_value: str,
+) -> None:
+    env = dict(_VALID_ENV, MAX_WEIGHTED_COST=bad_value)
+
+    with pytest.raises(SettingsError) as exc_info:
+        Settings.from_env(env)
+
+    message = str(exc_info.value)
+    assert "MAX_WEIGHTED_COST" in message
+    if bad_value not in {"0", "-1", "100001"}:
+        assert bad_value not in message
+
+
 def test_settings_loads_local_dotenv_when_env_not_supplied(
     tmp_path, monkeypatch
 ) -> None:

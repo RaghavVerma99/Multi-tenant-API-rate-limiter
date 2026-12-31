@@ -10,9 +10,11 @@ from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .api import admin, health, v1
+from .api import metrics as metrics_routes
 from .config import Settings
 from .db import Database
 from .dependencies import DependencyChecks, RuntimeDependencies
+from .metrics import ServiceMetrics
 from .errors import (
     ApiError,
     api_error_handler,
@@ -57,6 +59,7 @@ def create_app(
     app.state.settings = resolved_settings
     app.state.dependencies = runtime_dependencies
     app.state.key_repository = key_repository
+    app.state.metrics = ServiceMetrics()
     app.add_middleware(RequestBodyLimitMiddleware)
     app.add_exception_handler(ApiError, api_error_handler)
     app.add_exception_handler(StarletteHTTPException, http_error_handler)
@@ -65,4 +68,5 @@ def create_app(
     app.include_router(health.router)
     app.include_router(admin.router)
     app.include_router(v1.router)
+    app.include_router(metrics_routes.router)
     return app

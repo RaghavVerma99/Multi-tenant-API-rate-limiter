@@ -238,3 +238,142 @@ async def test_policy_admin_routes_require_auth(api_client, key_repository) -> N
         params={"route_id": "demo.resource"},
     )
     assert response.status_code == 401
+
+
+async def test_list_plans_requires_admin_and_returns_bounded_summary(
+    api_client, key_repository, admin_headers
+) -> None:
+    key_repository.seed_plan(
+        name="token-plan",
+        scope="api_key",
+        algorithm="token_bucket",
+        limit_value=None,
+        window_seconds=None,
+        capacity=10,
+        refill_rate_per_second="2.5",
+        policy_version=4,
+    )
+    key_repository.seed_plan(name="fixed-plan")
+
+    unauthorized = await api_client.get("/admin/v1/plans")
+    response = await api_client.get("/admin/v1/plans", headers=admin_headers)
+
+    assert unauthorized.status_code == 401
+    assert response.status_code == 200
+    plans = response.json()
+    assert [plan["name"] for plan in plans] == ["fixed-plan", "token-plan"]
+    fixed, token = plans
+    assert fixed["algorithm"] == "fixed_window"
+    assert fixed["quota"] == {"limit": 60, "window_seconds": 60}
+    assert token["scope"] == "api_key"
+    assert token["version"] == 4
+    assert token["quota"] == {"capacity": 10, "refill_rate_per_second": 2.5}
+    assert "secret" not in response.text
+
+
+async def test_policy_update_increments_version_and_updates_diagnostics(
+    api_client, key_repository, admin_headers
+) -> None:
+    plan_id = key_repository.seed_plan()
+    tenant_id = key_repository.seed_tenant(plan_id=plan_id)
+
+    first = await api_client.put(
+        f"/admin/v1/tenants/{tenant_id}/policy",
+        headers=admin_headers,
+        json={"algorithm": "fixed_window", "limit": 5, "window_seconds": 60},
+    )
+    second = await api_client.put(
+        f"/admin/v1/tenants/{tenant_id}/policy",
+        headers=admin_headers,
+        json={"algorithm": "sliding_window_log", "limit": 7, "window_seconds": 30},
+    )
+    effective = await api_client.get(
+        f"/admin/v1/tenants/{tenant_id}/effective-policy",
+        headers=admin_headers,
+        params={"route_id": "demo.resource"},
+    )
+
+    assert first.status_code == 200 and first.json()["version"] == 1
+    assert second.status_code == 200
+    assert second.json()["id"] == first.json()["id"]
+    assert second.json()["version"] == 2
+    assert second.json()["algorithm"] == "sliding_window_log"
+    assert second.json()["quota"] == {"limit": 7, "window_seconds": 30}
+    body = effective.json()
+    assert body["version"] == 2
+    assert body["source"] == "tenant_override"
+    assert body["scope"] == "tenant"
+    assert body["algorithm"] == "sliding_window_log"
+    assert body["quota"] == {"limit": 7, "window_seconds": 30}
+
+
+async def test_policy_override_delete_and_recreate_gets_new_policy_identity(
+    api_client, key_repository, admin_headers
+) -> None:
+    plan_id = key_repository.seed_plan(algorithm="sliding_window_log", limit_value=9, window_seconds=60)
+    tenant_id = key_repository.seed_tenant(plan_id=plan_id)
+
+    created = await api_client.put(
+        f"/admin/v1/tenants/{tenant_id}/policy",
+        headers=admin_headers,
+        json={"route_id": "usage.read", "algorithm": "fixed_window", "limit": 2, "window_seconds": 30},
+    )
+    deleted = await api_client.delete(
+        f"/admin/v1/tenants/{tenant_id}/policy",
+        headers=admin_headers,
+        params={"route_id": "usage.read"},
+    )
+    reverted = await api_client.get(
+        f"/admin/v1/tenants/{tenant_id}/effective-policy",
+        headers=admin_headers,
+        params={"route_id": "usage.read"},
+    )
+    recreated = await api_client.put(
+        f"/admin/v1/tenants/{tenant_id}/policy",
+        headers=admin_headers,
+        json={"route_id": "usage.read", "algorithm": "fixed_window", "limit": 3, "window_seconds": 30},
+    )
+
+    assert created.json()["version"] == 1
+    assert deleted.status_code == 204
+    assert reverted.json()["source"] == "plan_default"
+    assert reverted.json()["algorithm"] == "sliding_window_log"
+    assert reverted.json()["quota"] == {"limit": 9, "window_seconds": 60}
+    assert recreated.json()["version"] == 1
+    assert recreated.json()["id"] != created.json()["id"]
+
+
+async def test_plan_default_scope_is_preserved_without_overrides(
+    api_client, key_repository, admin_headers
+) -> None:
+    plan_id = key_repository.seed_plan(
+        scope="api_key",
+        algorithm="token_bucket",
+        limit_value=None,
+        window_seconds=None,
+        capacity=10,
+        refill_rate_per_second=2,
+    )
+    tenant_id = key_repository.seed_tenant(plan_id=plan_id)
+    key, _ = key_repository.seed_key(tenant_id)
+
+    response = await api_client.get(
+        f"/admin/v1/tenants/{tenant_id}/effective-policy",
+        headers=admin_headers,
+        params={"route_id": "demo.weighted", "api_key_id": str(key.id)},
+    )
+
+    body = response.json()
+    assert body["source"] == "plan_default"
+    assert body["scope"] == "api_key"
+    assert body["algorithm"] == "token_bucket"
+    assert body["quota"] == {"capacity": 10, "refill_rate_per_second": 2}
+
+
+async def test_list_plans_returns_503_when_database_unavailable(
+    api_client, key_repository, admin_headers
+) -> None:
+    key_repository.unavailable = True
+    response = await api_client.get("/admin/v1/plans", headers=admin_headers)
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "SERVICE_UNAVAILABLE"

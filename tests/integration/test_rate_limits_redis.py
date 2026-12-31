@@ -246,3 +246,130 @@ async def test_concurrent_fixed_window_never_exceeds_limit() -> None:
     finally:
         await client.delete(key)
         await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_sliding_window_never_exceeds_limit() -> None:
+    settings = _require()
+    client = await _redis(settings)
+    tenant_id = uuid.uuid4()
+    policy = _policy(algorithm="sliding_window_log", limit_value=5, window_seconds=60)
+    key = build_rate_limit_key(tenant_id=tenant_id, api_key_id=None, route_id="demo.resource", policy=policy)
+    try:
+        await client.delete(key)
+        results = await asyncio.gather(*[
+            check_rate_limit(client, policy=policy, tenant_id=tenant_id, api_key_id=None, route_id="demo.resource")
+            for _ in range(20)
+        ])
+        assert sum(1 for result in results if result.allowed) == 5
+        assert await client.zcard(key) == 5
+        ttl = await client.ttl(key)
+        assert ttl > 0
+    finally:
+        await client.delete(key)
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_token_bucket_never_spends_more_than_capacity() -> None:
+    settings = _require()
+    client = await _redis(settings)
+    tenant_id = uuid.uuid4()
+    policy = _policy(
+        algorithm="token_bucket",
+        limit_value=None,
+        window_seconds=None,
+        capacity=5,
+        refill_rate_per_second=Decimal("0.0001"),
+    )
+    key = build_rate_limit_key(tenant_id=tenant_id, api_key_id=None, route_id="demo.weighted", policy=policy)
+    try:
+        await client.delete(key)
+        results = await asyncio.gather(*[
+            check_rate_limit(
+                client,
+                policy=policy,
+                tenant_id=tenant_id,
+                api_key_id=None,
+                route_id="demo.weighted",
+                cost=1,
+            )
+            for _ in range(20)
+        ])
+        assert sum(1 for result in results if result.allowed) == 5
+        state = await client.hgetall(key)
+        assert 0.0 <= float(state["tokens"]) < 0.1
+        ttl = await client.ttl(key)
+        assert ttl > 0
+    finally:
+        await client.delete(key)
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_weighted_token_bucket_rejects_without_partial_consumption() -> None:
+    settings = _require()
+    client = await _redis(settings)
+    tenant_id = uuid.uuid4()
+    policy = _policy(
+        algorithm="token_bucket",
+        limit_value=None,
+        window_seconds=None,
+        capacity=7,
+        refill_rate_per_second=Decimal("0.0001"),
+    )
+    key = build_rate_limit_key(tenant_id=tenant_id, api_key_id=None, route_id="demo.weighted", policy=policy)
+    try:
+        await client.delete(key)
+        results = await asyncio.gather(*[
+            check_rate_limit(
+                client,
+                policy=policy,
+                tenant_id=tenant_id,
+                api_key_id=None,
+                route_id="demo.weighted",
+                cost=2,
+            )
+            for _ in range(10)
+        ])
+        assert sum(1 for result in results if result.allowed) == 3
+        state = await client.hgetall(key)
+        # 7 - (3 * 2) = 1 token remains; denied weighted requests consumed nothing.
+        assert 1.0 <= float(state["tokens"]) < 1.1
+    finally:
+        await client.delete(key)
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_token_bucket_new_bucket_starts_at_capacity_and_refill_is_capped() -> None:
+    settings = _require()
+    client = await _redis(settings)
+    tenant_id = uuid.uuid4()
+    policy = _policy(
+        algorithm="token_bucket",
+        limit_value=None,
+        window_seconds=None,
+        capacity=3,
+        refill_rate_per_second=Decimal("1"),
+    )
+    key = build_rate_limit_key(tenant_id=tenant_id, api_key_id=None, route_id="demo.resource", policy=policy)
+    try:
+        await client.delete(key)
+        denied = await check_rate_limit(
+            client, policy=policy, tenant_id=tenant_id, api_key_id=None, route_id="demo.resource", cost=4
+        )
+        assert denied.allowed is False
+        # First decision initializes at capacity, then persists a capped refill state.
+        state = await client.hgetall(key)
+        assert float(state["tokens"]) <= 3.0
+
+        await client.hset(key, mapping={"tokens": "3", "last_refill_ms": "0"})
+        allowed = await check_rate_limit(
+            client, policy=policy, tenant_id=tenant_id, api_key_id=None, route_id="demo.resource", cost=1
+        )
+        assert allowed.allowed is True
+        assert allowed.available_tokens == 2
+    finally:
+        await client.delete(key)
+        await client.aclose()

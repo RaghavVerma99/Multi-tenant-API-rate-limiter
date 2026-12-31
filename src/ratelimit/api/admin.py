@@ -187,29 +187,72 @@ class PolicyResponse(BaseModel):
     quota: dict[str, object]
 
 
-def _policy_response(record) -> dict[str, object]:
+class PlanResponse(BaseModel):
+    id: UUID
+    name: str
+    is_active: bool
+    scope: str
+    algorithm: str
+    version: int
     quota: dict[str, object]
+
+
+def _quota_payload(record) -> dict[str, object]:
     if record.algorithm in {"fixed_window", "sliding_window_log"}:
-        quota = {"limit": record.limit_value, "window_seconds": record.window_seconds}
-    else:
-        refill = record.refill_rate_per_second
-        if refill is not None:
-            from decimal import Decimal
-            d = Decimal(str(refill)).normalize()
-            refill = int(d) if d == d.to_integral() else float(d)
-        quota = {"capacity": record.capacity, "refill_rate_per_second": refill}
+        return {"limit": record.limit_value, "window_seconds": record.window_seconds}
+    refill = record.refill_rate_per_second
+    if refill is not None:
+        from decimal import Decimal
+
+        normalized = Decimal(str(refill)).normalize()
+        refill = int(normalized) if normalized == normalized.to_integral() else float(normalized)
+    return {"capacity": record.capacity, "refill_rate_per_second": refill}
+
+
+def _policy_response(record) -> dict[str, object]:
     return {
         "id": record.id,
         "owner_id": record.owner_id,
         "route_id": record.route_id,
         "algorithm": record.algorithm,
         "version": record.policy_version,
-        "quota": quota,
+        "quota": _quota_payload(record),
+    }
+
+
+def _plan_response(record) -> dict[str, object]:
+    return {
+        "id": record.id,
+        "name": record.name,
+        "is_active": record.is_active,
+        "scope": record.scope,
+        "algorithm": record.algorithm,
+        "version": record.policy_version,
+        "quota": _quota_payload(record),
     }
 
 
 def _tenant_response(record) -> dict[str, object]:
     return {"id": record.id, "name": record.name, "plan_id": record.plan_id, "status": record.status}
+
+
+@router.get(
+    "/plans",
+    response_model=list[PlanResponse],
+    dependencies=[Depends(require_admin)],
+    responses={
+        401: {"description": "Missing or invalid admin credential", "model": ErrorEnvelope},
+        503: {"description": "Database unavailable", "model": ErrorEnvelope},
+    },
+)
+async def list_plans(request: Request) -> list[dict[str, object]]:
+    """List seeded plans read-only for operator and benchmark workflows."""
+    repository = get_key_repository(request)
+    try:
+        plans = await repository.list_plans()
+    except RepositoryUnavailableError:
+        raise ApiError(503, "SERVICE_UNAVAILABLE", "Database unavailable") from None
+    return [_plan_response(plan) for plan in plans]
 
 
 @router.post(

@@ -174,6 +174,16 @@ class SqlAlchemyKeyRepository:
         except SQLAlchemyError:
             raise RepositoryUnavailableError from None
 
+    async def list_plans(self) -> list[PlanRecord]:
+        try:
+            async with self._session_factory() as session:
+                rows = (
+                    await session.execute(select(Plan).order_by(Plan.name))
+                ).scalars().all()
+                return [_plan_record(row) for row in rows]
+        except SQLAlchemyError:
+            raise RepositoryUnavailableError from None
+
     async def create_tenant(self, *, name: str, plan_id: UUID) -> TenantRecord:
         try:
             async with self._session_factory() as session:

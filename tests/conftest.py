@@ -231,6 +231,32 @@ class InMemoryKeyRepository:
         from decimal import Decimal
         return PlanRecord(id=row.id, name=row.name, is_active=row.is_active, scope=row.scope, algorithm=row.algorithm, limit_value=row.limit_value, window_seconds=row.window_seconds, capacity=row.capacity, refill_rate_per_second=Decimal(str(row.refill_rate_per_second)) if row.refill_rate_per_second is not None else None, policy_version=row.policy_version)
 
+    async def list_plans(self):
+        self._check_available()
+        from decimal import Decimal
+        from ratelimit.repositories import PlanRecord
+        records = []
+        for row in sorted(self.plans.values(), key=lambda item: item.name):
+            records.append(
+                PlanRecord(
+                    id=row.id,
+                    name=row.name,
+                    is_active=row.is_active,
+                    scope=row.scope,
+                    algorithm=row.algorithm,
+                    limit_value=row.limit_value,
+                    window_seconds=row.window_seconds,
+                    capacity=row.capacity,
+                    refill_rate_per_second=(
+                        Decimal(str(row.refill_rate_per_second))
+                        if row.refill_rate_per_second is not None
+                        else None
+                    ),
+                    policy_version=row.policy_version,
+                )
+            )
+        return records
+
     async def create_tenant(self, *, name: str, plan_id: UUID):
         self._check_available()
         from ratelimit.repositories import KeyConflictError, TenantRecord
